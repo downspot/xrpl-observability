@@ -527,7 +527,7 @@
     {
       "id": 7,
       "title": "Cache Hit Rates",
-      "description": "Percentage of cache lookups served from cache. Higher is better. Ledger Cache is cumulative since rippled startup (reported directly by rippled). Node Read is a real-time window (per-scrape delta) \u2014 it dips when peers request historical state the node has pruned, then recovers as normal reads resume.",
+      "description": "Percentage of lookups served from cache. Higher is better. Ledger Cache is cumulative since xrpld startup (reported directly by xrpld). Node Read and CachedView are 5-minute rates computed from counters (exporter v1.6.0+), so they're smooth and survive restarts. Node Read dips when peers request historical state the node has pruned, then recovers as normal reads resume. CachedView is xrpld's cache for ledger state lookups.",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -555,10 +555,20 @@
             "type": "prometheus",
             "uid": "${PROMETHEUS}"
           },
-          "expr": "avg_over_time(rippled_cache_node_read_hit_rate{node_type=~\"$node_type\"}[5m])",
-          "legendFormat": "{{node_type}} Node Read (5m avg)",
+          "expr": "100 * rate(rippled_db_node_reads_hit_total{node_type=~\"$node_type\"}[5m]) / rate(rippled_db_node_reads_total{node_type=~\"$node_type\"}[5m])",
+          "legendFormat": "{{node_type}} Node Read (5m)",
           "interval": "30s",
           "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${PROMETHEUS}"
+          },
+          "expr": "100 * rate(rippled_cachedview_hits_total{node_type=~\"$node_type\"}[5m]) / (rate(rippled_cachedview_hits_total{node_type=~\"$node_type\"}[5m]) + rate(rippled_cachedview_misses_total{node_type=~\"$node_type\"}[5m]))",
+          "legendFormat": "{{node_type}} CachedView (5m)",
+          "interval": "30s",
+          "refId": "C"
         }
       ],
       "options": {
@@ -2119,8 +2129,8 @@
     },
     {
       "id": 31,
-      "title": "Validations Cached",
-      "description": "Number of validator signatures currently held in the validation cache.",
+      "title": "Diverged Peers",
+      "description": "Connected peers xrpld flags as diverged: on a different ledger chain from this node. A few can be normal; a sustained rise can be an early sign of a network problem. No baseline yet, so no colour thresholds: watch the trend in 'Peers by Tracking Status'.",
       "type": "stat",
       "datasource": {
         "type": "prometheus",
@@ -2138,7 +2148,7 @@
             "type": "prometheus",
             "uid": "${PROMETHEUS}"
           },
-          "expr": "rippled_validations_cached{node_type=~\"$node_type\"}",
+          "expr": "rippled_peers_by_track{node_type=~\"$node_type\",track=\"diverged\"}",
           "legendFormat": "{{node_type}}",
           "refId": "A",
           "instant": true
@@ -3286,6 +3296,198 @@
               {
                 "color": "red",
                 "value": 100
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 49,
+      "title": "Peer Bandwidth",
+      "description": "Peer-to-peer traffic across all connected peers, in bytes per second, received and sent (sum of xrpld's per-peer rolling averages).",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 146
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${PROMETHEUS}"
+          },
+          "expr": "rippled_peer_bandwidth_bytes_per_second{node_type=~\"$node_type\"}",
+          "legendFormat": "{{node_type}} {{direction}}",
+          "interval": "30s",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        },
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "smooth"
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 50,
+      "title": "Peers by Tracking Status",
+      "description": "Connected peers by ledger tracking: converged (on this node's ledger chain), diverged (on a different chain), unknown (not yet determined, common for new connections).",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 146
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${PROMETHEUS}"
+          },
+          "expr": "rippled_peers_by_track{node_type=~\"$node_type\"}",
+          "legendFormat": "{{node_type}} {{track}}",
+          "interval": "30s",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        },
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "smooth"
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 51,
+      "title": "Fee Escalation",
+      "description": "The open ledger's fee as a multiple of the base (reference) fee. 1x is normal; above 1x the network is busy and the open ledger is charging escalated fees, which is when the transaction queue fills.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 154
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${PROMETHEUS}"
+          },
+          "expr": "rippled_fee_level{node_type=~\"$node_type\",level=\"open_ledger\"} / ignoring(level) rippled_fee_level{node_type=~\"$node_type\",level=\"reference\"}",
+          "legendFormat": "{{node_type}} open-ledger fee multiple",
+          "interval": "30s",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        },
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix:x",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 5,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "smooth"
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
               }
             ]
           }

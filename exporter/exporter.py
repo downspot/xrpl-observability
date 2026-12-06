@@ -28,7 +28,7 @@ from typing import Any
 import requests
 from prometheus_client import Counter as PromCounter, Gauge, start_http_server
 
-__version__ = "1.5.1"
+__version__ = "1.6.0"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -95,6 +95,10 @@ _db_node_reads_duration_us_last: int = 0
 # pruned) makes it drop off a cliff and then recover only very slowly.
 _node_reads_hit_last: int = 0
 _node_reads_total_last: int = 0
+# Last raw values for the counters added in v1.6.0 (xrpld reports them cumulative since its startup).
+_db_node_reads_hit_last: int = 0
+_cachedview_hits_last: int = 0
+_cachedview_misses_last: int = 0
 
 # Tracks last-seen rippled uptime; used to detect rippled restarts across scrapes
 _last_rippled_uptime_seconds: int | None = None
@@ -341,6 +345,22 @@ rippled_fee_minimum_drops = Gauge(
     COMMON_LABELS,
 )
 
+rippled_fee_level = Gauge(
+    "rippled_fee_level",
+    "Fee levels from the fee method, by level (minimum, median, open_ledger, reference), in xrpld "
+    "fee-level units where reference_level is the base fee. open_ledger_level above reference_level "
+    "means the open ledger is charging escalated fees; their ratio is the escalation multiple",
+    COMMON_LABELS + ["level"],
+)
+
+# The fee method's "levels" keys, and the label each is exported under.
+FEE_LEVEL_FIELDS: tuple[tuple[str, str], ...] = (
+    ("minimum", "minimum_level"),
+    ("median", "median_level"),
+    ("open_ledger", "open_ledger_level"),
+    ("reference", "reference_level"),
+)
+
 rippled_ledger_current_tx_count = Gauge(
     "rippled_ledger_current_tx_count",
     "Number of transactions in the current open ledger",
@@ -415,7 +435,9 @@ rippled_cache_node_read_hit_rate = Gauge(
     "rippled_cache_node_read_hit_rate",
     "Node read cache hit rate (%) over the most recent scrape window, not "
     "cumulative since startup. Falls back to the cumulative rate until two "
-    "scrapes have been observed, or when no reads occurred in the window.",
+    "scrapes have been observed, or when no reads occurred in the window. "
+    "A single scrape window is short, so this jumps around; for a smooth rate graph "
+    "rate(rippled_db_node_reads_hit_total[5m]) / rate(rippled_db_node_reads_total[5m]).",
     COMMON_LABELS,
 )
 
@@ -613,9 +635,22 @@ rippled_cache_fullbelow_size = Gauge(
     COMMON_LABELS,
 )
 
-rippled_validations_cached = Gauge(
-    "rippled_validations_cached",
-    "Number of validator signatures currently held in the validation cache",
+rippled_db_node_reads_hit = PromCounter(
+    "rippled_db_node_reads_hit",
+    "Node store reads served from cache since exporter start (use rate()). Smooth hit rate: "
+    "rate(rippled_db_node_reads_hit_total[5m]) / rate(rippled_db_node_reads_total[5m])",
+    COMMON_LABELS,
+)
+
+rippled_cachedview_hits = PromCounter(
+    "rippled_cachedview_hits",
+    "Ledger state lookups served by xrpld's CachedView cache since exporter start (use rate())",
+    COMMON_LABELS,
+)
+
+rippled_cachedview_misses = PromCounter(
+    "rippled_cachedview_misses",
+    "Ledger state lookups that missed xrpld's CachedView cache since exporter start (use rate())",
     COMMON_LABELS,
 )
 
@@ -681,11 +716,23 @@ rippled_peer_non_sane_total = Gauge(
     COMMON_LABELS,
 )
 
-rippled_peer_messages = Gauge(
-    "rippled_peer_messages",
-    "Total protocol messages accumulated across all currently connected peers",
-    COMMON_LABELS,
+rippled_peer_bandwidth_bytes_per_second = Gauge(
+    "rippled_peer_bandwidth_bytes_per_second",
+    "Peer-to-peer traffic across all connected peers, in bytes per second, by direction (recv/sent). "
+    "Sum of each peer's avg_bps_* field, which xrpld averages over its last 30 measurement intervals "
+    "(despite the name, xrpld computes it in bytes, not bits)",
+    COMMON_LABELS + ["direction"],
 )
+
+rippled_peers_by_track = Gauge(
+    "rippled_peers_by_track",
+    "Connected peers by ledger-tracking status: converged (on our ledger chain), diverged (on a "
+    "different chain), unknown. Sustained diverged peers can be an early sign of a network problem",
+    COMMON_LABELS + ["track"],
+)
+
+# Every tracking status xrpld can report for a peer; a peer with no "track" field is converged.
+PEER_TRACK_STATUSES: tuple[str, ...] = ("converged", "diverged", "unknown")
 
 # --- consensus additional metrics ---
 
@@ -796,6 +843,15 @@ def query_rpc(method: str) -> dict[str, Any]:
         raise RpcError(method, result)
 
     return data
+
+
+def cumulative_delta(raw_value: int, last_value: int) -> int:
+    """How much a cumulative-since-startup xrpld counter grew since the last scrape.
+
+    If the raw value fell below the last reading, xrpld restarted and reset the counter, so the
+    whole current value is new since then. Same rule the older counters in this file use inline.
+    """
+    return raw_value - last_value if raw_value >= last_value else raw_value
 
 
 def set_endpoint_success(endpoint: str, success: int) -> None:
@@ -1060,6 +1116,15 @@ def update_fee_metrics() -> None:
         int(result.get("expected_ledger_size", 0))
     )
 
+    # Fee levels arrive as strings, e.g. "256". A missing level is left unexported rather than
+    # set to 0, which would read as "no fee" instead of "not reported".
+    fee_levels: dict[str, Any] = result.get("levels", {})
+    for level_label, level_field in FEE_LEVEL_FIELDS:
+        if level_field in fee_levels:
+            rippled_fee_level.labels(node_type=NODE_TYPE, level=level_label).set(
+                int(fee_levels[level_field])
+            )
+
     logger.info(
         "fee %s median=%s open_ledger=%s queue=%s/%s",
         NODE_TYPE,
@@ -1086,7 +1151,12 @@ def update_peer_metrics() -> None:
         rippled_peer_inbound_total.labels(node_type=NODE_TYPE).set(0)
         rippled_peer_outbound_total.labels(node_type=NODE_TYPE).set(0)
         rippled_peer_non_sane_total.labels(node_type=NODE_TYPE).set(0)
-        rippled_peer_messages.labels(node_type=NODE_TYPE).set(0)
+        for direction in ("recv", "sent"):
+            rippled_peer_bandwidth_bytes_per_second.labels(
+                node_type=NODE_TYPE, direction=direction
+            ).set(0)
+        for track_status in PEER_TRACK_STATUSES:
+            rippled_peers_by_track.labels(node_type=NODE_TYPE, track=track_status).set(0)
 
         for stale_version in _peer_version_labels_last:
             rippled_peer_version_total.labels(
@@ -1122,11 +1192,25 @@ def update_peer_metrics() -> None:
     non_sane_count: int = sum(1 for p in peers if p.get("sanity", "sane") != "sane")
     rippled_peer_non_sane_total.labels(node_type=NODE_TYPE).set(non_sane_count)
 
-    # Sum of per-peer message counts since each connection was established.
-    # Exposed as a Gauge (not Counter) because the total can decrease when peers disconnect.
-    rippled_peer_messages.labels(node_type=NODE_TYPE).set(
-        sum(int(p.get("messages", 0)) for p in peers)
+    # Node-wide P2P bandwidth: each peer reports metrics.avg_bps_recv/sent, a rolling average in
+    # bytes per second (strings in the JSON). Summed across the peers connected right now.
+    for direction, metrics_field in (("recv", "avg_bps_recv"), ("sent", "avg_bps_sent")):
+        rippled_peer_bandwidth_bytes_per_second.labels(
+            node_type=NODE_TYPE, direction=direction
+        ).set(sum(int(p.get("metrics", {}).get(metrics_field, 0)) for p in peers))
+
+    # Ledger tracking: xrpld sets "track" to "diverged" or "unknown", and omits it when the peer
+    # is on our ledger chain. Every status is always set (to 0 when absent) so a peer that
+    # recovers drops its old status instead of leaving a stale count behind.
+    # Any status this exporter doesn't know yet is counted as "unknown" rather than dropped.
+    track_counts: Counter[str] = Counter(
+        reported if reported in PEER_TRACK_STATUSES else "unknown"
+        for reported in (str(p.get("track", "converged")) for p in peers)
     )
+    for track_status in PEER_TRACK_STATUSES:
+        rippled_peers_by_track.labels(node_type=NODE_TYPE, track=track_status).set(
+            track_counts.get(track_status, 0)
+        )
 
     version_counts: Counter[str] = Counter(str(p.get("version", "unknown")) for p in peers)
     current_versions: set[str] = set()
@@ -1162,6 +1246,9 @@ def update_counts_metrics() -> None:
     global _db_node_reads_duration_us_last
     global _node_reads_hit_last
     global _node_reads_total_last
+    global _db_node_reads_hit_last
+    global _cachedview_hits_last
+    global _cachedview_misses_last
 
     data = query_rpc("get_counts")
     result: dict[str, Any] = data["result"]
@@ -1207,6 +1294,25 @@ def update_counts_metrics() -> None:
 
     _node_reads_hit_last = node_reads_hit
     _node_reads_total_last = node_reads_total
+
+    # The same hits as a counter, so Grafana can compute a smooth hit rate over any window with
+    # rate(); rippled_db_node_reads (below) already counts the total.
+    reads_hit_delta: int = cumulative_delta(node_reads_hit, _db_node_reads_hit_last)
+    if reads_hit_delta > 0:
+        rippled_db_node_reads_hit.labels(node_type=NODE_TYPE).inc(reads_hit_delta)
+    _db_node_reads_hit_last = node_reads_hit
+
+    # CachedView: xrpld's cache for ledger state lookups. Plain integers in get_counts (not strings).
+    cachedview_hits: int = int(result.get("CachedView::hit", 0))
+    cachedview_misses: int = int(result.get("CachedView::miss", 0))
+    cachedview_hits_delta: int = cumulative_delta(cachedview_hits, _cachedview_hits_last)
+    cachedview_misses_delta: int = cumulative_delta(cachedview_misses, _cachedview_misses_last)
+    if cachedview_hits_delta > 0:
+        rippled_cachedview_hits.labels(node_type=NODE_TYPE).inc(cachedview_hits_delta)
+    if cachedview_misses_delta > 0:
+        rippled_cachedview_misses.labels(node_type=NODE_TYPE).inc(cachedview_misses_delta)
+    _cachedview_hits_last = cachedview_hits
+    _cachedview_misses_last = cachedview_misses
 
     rippled_db_read_queue.labels(node_type=NODE_TYPE).set(int(result.get("read_queue", 0)))
     rippled_db_write_load.labels(node_type=NODE_TYPE).set(int(result.get("write_load", 0)))
@@ -1299,9 +1405,6 @@ def update_counts_metrics() -> None:
     )
     rippled_cache_fullbelow_size.labels(node_type=NODE_TYPE).set(
         int(result.get("fullbelow_size", 0))
-    )
-    rippled_validations_cached.labels(node_type=NODE_TYPE).set(
-        int(result.get("validations_cached", 0))
     )
     rippled_cache_al_size.labels(node_type=NODE_TYPE).set(
         int(result.get("AL_size", 0))

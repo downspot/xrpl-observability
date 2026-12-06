@@ -78,12 +78,13 @@ One exporter instance runs per rippled node. Each exporter shares its target nod
 | `rippled_fee_median_drops` | Gauge | Median fee in drops |
 | `rippled_fee_open_ledger_drops` | Gauge | Open ledger fee in drops |
 | `rippled_fee_minimum_drops` | Gauge | Minimum accepted fee in drops |
+| `rippled_fee_level` | Gauge | Fee levels from the `fee` RPC in xrpld fee-level units (`level` label: minimum, median, open_ledger, reference). `open_ledger / reference` is the fee escalation multiple: 1 = normal |
 | `rippled_ledger_current_tx_count` | Gauge | Transactions in current open ledger |
 | `rippled_ledger_queue_tx_count` | Gauge | Transactions in queue |
 | `rippled_ledger_queue_tx_max` | Gauge | Max queue capacity |
 | `rippled_ledger_expected_tx_count` | Gauge | Expected transactions per ledger |
 | `rippled_cache_ledger_hit_rate` | Gauge | Ledger cache hit rate (%) |
-| `rippled_cache_node_read_hit_rate` | Gauge | Node read cache hit rate (%), computed over the most recent scrape window (not cumulative since startup) so it reflects current behaviour |
+| `rippled_cache_node_read_hit_rate` | Gauge | Node read cache hit rate (%) over the most recent scrape window. A single window is short, so it jumps around; for a smooth graph use `rate(rippled_db_node_reads_hit_total[5m]) / rate(rippled_db_node_reads_total[5m])` |
 | `rippled_db_read_queue` | Gauge | Pending DB read requests |
 | `rippled_db_write_load` | Gauge | DB write load |
 | `rippled_consensus_proposing` | Gauge | 1 if node is proposing |
@@ -109,12 +110,15 @@ One exporter instance runs per rippled node. Each exporter shares its target nod
 | `rippled_node_size` | Gauge | Configured node size as numeric (0=tiny … 4=huge) |
 | `rippled_db_node_writes_total` | Counter | Total write operations to the NuDB/RocksDB store since startup (use `rate()`) |
 | `rippled_db_node_reads_total` | Counter | Total read operations from the NuDB/RocksDB store since startup (use `rate()`) |
+| `rippled_db_node_reads_hit_total` | Counter | Node store reads served from cache (use `rate()`; divide by `rate(rippled_db_node_reads_total)` for the hit rate) |
+| `rippled_cachedview_hits_total` | Counter | Ledger state lookups served by xrpld's CachedView cache (use `rate()`) |
+| `rippled_cachedview_misses_total` | Counter | Ledger state lookups that missed the CachedView cache (use `rate()`) |
 | `rippled_db_size_kb` | Gauge | Database file size in KB (`database` label: ledger, transaction, total) |
 | `rippled_cache_treenode_size` | Gauge | Objects in the SHAMap tree node cache |
 | `rippled_cache_fullbelow_size` | Gauge | Entries in the full-below cache |
-| `rippled_validations_cached` | Gauge | Validator signatures currently held in the validation cache |
 | `rippled_peer_non_sane_total` | Gauge | Connected peers with non-sane status; should always be 0 |
-| `rippled_peer_messages` | Gauge | Total protocol messages accumulated across all currently connected peers |
+| `rippled_peer_bandwidth_bytes_per_second` | Gauge | Peer-to-peer traffic across all connected peers, in bytes per second (`direction` label: recv, sent). Sum of xrpld's per-peer rolling averages |
+| `rippled_peers_by_track` | Gauge | Connected peers by ledger tracking status (`track` label: converged, diverged, unknown) |
 | `rippled_consensus_phase` | Gauge | Current consensus phase (0=open 1=establish 2=accepted) |
 | `rippled_amendments_enabled_total` | Gauge | Total amendments currently enabled on this network |
 | `rippled_amendments_pending_total` | Gauge | Amendments at the voting threshold pending activation |
@@ -146,6 +150,8 @@ One exporter instance runs per rippled node. Each exporter shares its target nod
 | `rippled_job_type_peak_time_ms` | Gauge | Peak execution time in ms per job type (`job_type` label) |
 | `rippled_job_type_avg_time_ms` | Gauge | Average execution time in ms per job type (`job_type` label) |
 | `rippled_job_type_in_progress` | Gauge | Jobs currently in-flight per job type (`job_type` label) |
+| `rippled_job_queue_in_progress` | Gauge | Jobs currently executing per job type, from the job queue (`job_type` label) |
+| `rippled_job_queue_deferred` | Gauge | Jobs queued but not yet started per job type; sustained non-zero values mean a processing backlog (`job_type` label) |
 
 ### Deployment
 
@@ -230,11 +236,11 @@ Both dashboards use a `${PROMETHEUS}` datasource placeholder and will prompt for
 ![rippled Deep Dive — Middle](screenshots/detailed-middle.png)
 ![rippled Deep Dive — Bottom](screenshots/detailed-bottom.png)
 
-44 panels — detailed analysis. Default time range: 6h / 30s refresh.
+47 panels — detailed analysis. Default time range: 6h / 30s refresh.
 
 - Inbound vs outbound peers, peer latency (capped at 500ms), consensus disputes
 - Network fees (base / median / open ledger), transaction queue, version spread (bar chart)
-- Cache hit rates, DB queue & write load
+- Cache hit rates (ledger cache, node read and CachedView as smooth 5-minute rates), DB queue & write load
 - I/O latency, load factor (all components: network, server, fee escalation, fee queue, local, net, cluster), load threads, transaction queue overflow
 - Ledger Fetch Activity (active/incomplete fetches, cumulative timeouts)
 - Ledger Age, Reserves (base + owner increment in XRP)
@@ -242,13 +248,14 @@ Both dashboards use a `${PROMETHEUS}` datasource placeholder and will prompt for
 - Validator List Site Health (current UP/DOWN status per site), Non-sane Peers
 - Ledger History Range (range size — climbs steadily and drops at each NuDB rotation)
 - Database Sizes, DB Read/Write Ops rate
-- UNL Size, Validations Cached, Validation Quorum, Amendments Enabled / Pending / Near Threshold
+- UNL Size, Diverged Peers, Validation Quorum, Amendments Enabled / Pending / Near Threshold
 - Peer disconnects/min, uptime, exporter health (endpoint scrape success, scrape duration, last success age)
 - Initial sync duration, historical ledger fetch rate
 - Cache Health: AL/SLE hit rates, AL size, TreeNode cache and track size
 - I/O Detail: node read/write byte rates, reads duration rate, read thread saturation
 - Objects in Memory: 10 key rippled object types (Ledger, STTx, STObject, SHAMap nodes, etc.), graphed with a current/max/mean legend table
 - Job Type Throughput: jobs/s per internal job type, graphed with a current/max/mean legend table
+- Peer Bandwidth (bytes/s received and sent), Peers by Tracking Status (converged / diverged / unknown), Fee Escalation (open-ledger fee as a multiple of the base fee)
 
 ### Template Variable
 
@@ -284,3 +291,6 @@ The rippled job is configured with a 3s scrape interval to match the ~3.5s ledge
 - **validator_info on peer nodes**: rippled returns error code 31 ("not a validator") on peer nodes for the `validator_info` RPC. The exporter silences this at DEBUG level.
 - **Same-host port conflict**: Both rippled instances expose admin port 5005 internally. When running peer and validator on the same host, bind them to different host ports (`5005` and `5006`) and set `RIPPLED_URL` accordingly in the exporter compose.
 - **xrpld 3.2.0 namespace rename**: rippled 3.2.0 renamed the binary to `xrpld` and the internal C++ namespace from `ripple::` to `xrpl::`. This changed the object keys in the `get_counts` RPC (e.g. `ripple::Ledger` → `xrpl::Ledger`), which silently broke `rippled_objects_in_memory` (all zeros) until v1.5.1. The exporter now reads the `xrpl::`-prefixed keys first and falls back to `ripple::`, so it works against both 3.2.0+ and pre-3.2.0 nodes. The JSON-RPC API itself (endpoint names, port 5005) is unchanged by the rename, so no `RIPPLED_URL` change is needed when upgrading a node to 3.2.0.
+- **Metrics removed in v1.6.0**: `rippled_validations_cached` and `rippled_peer_messages` had silently read 0 for a long time (Prometheus history confirmed it predates xrpld 3.5.0). xrpld no longer returns `validations_cached` in `get_counts`, and its `peers` entries have no `messages` field. Peer traffic is now covered by `rippled_peer_bandwidth_bytes_per_second`.
+- **Peer bandwidth units**: xrpld names the per-peer fields `avg_bps_recv` / `avg_bps_sent`, but computes them in **bytes** per second (`PeerImp::Metrics::averageBytes()`: bytes per interval ÷ seconds, averaged over the last 30 intervals), so the metric is named in bytes. A cross-check against the host's network interface counters agreed.
+- **Verified against xrpld 3.5.0**: all 11 endpoints scrape successfully, and every metric the dashboards query is exported.
